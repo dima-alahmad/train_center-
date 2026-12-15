@@ -7,6 +7,8 @@ import {
   scrypt as scryptCallback,
 } from 'node:crypto';
 import { Pool } from 'pg';
+import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaClient } from '../generated/prisma/client.js';
 
 const PASSWORD_HASH_BYTES = 64;
 const SALT_BYTE_LENGTH = 16;
@@ -21,6 +23,7 @@ if (!connectionString) {
 }
 
 const pool = new Pool({ connectionString });
+const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
 
 function scryptAsync(
   password: string,
@@ -83,19 +86,15 @@ function createRefreshToken(userId: number, secret: string) {
 }
 
 async function main() {
-  const client = await pool.connect();
-
-  try {
-    await client.query('BEGIN');
-
+  const seededIds = await prisma.$transaction(async (tx) => {
     let adminId: number;
-    const existingAdmin = await client.query(
-      'SELECT "id", "role", "isDeleted" FROM "User" WHERE "email" = $1',
-      [ADMIN_EMAIL],
-    );
+    const existingAdmin = await tx.user.findUnique({
+      where: { email: ADMIN_EMAIL },
+      select: { id: true, role: true, isDeleted: true },
+    });
 
-    if (existingAdmin.rows[0]) {
-      const admin = existingAdmin.rows[0];
+    if (existingAdmin) {
+      const admin = existingAdmin;
       if (admin.role !== 'admin' || admin.isDeleted) {
         throw new Error(
           `${ADMIN_EMAIL} exists but is not an active administrator account.`,
@@ -110,28 +109,27 @@ async function main() {
         );
       }
 
-      const result = await client.query(
-        `INSERT INTO "User"
-          ("name", "email", "passwordHash", "passwordChangeRequired", "role", "createdAt", "updatedAt")
-         VALUES ($1, $2, $3, true, 'admin', NOW(), NOW())
-         RETURNING "id"`,
-        [
-          'Training Center Admin',
-          ADMIN_EMAIL,
-          await hashPassword(initialPassword),
-        ],
-      );
-      adminId = result.rows[0].id;
+      const admin = await tx.user.create({
+        data: {
+          name: 'Training Center Admin',
+          email: ADMIN_EMAIL,
+          passwordHash: await hashPassword(initialPassword),
+          passwordChangeRequired: true,
+          role: 'admin',
+        },
+        select: { id: true },
+      });
+      adminId = admin.id;
     }
 
     let traineeId: number;
-    const existingTrainee = await client.query(
-      'SELECT "id", "role", "isDeleted" FROM "User" WHERE "email" = $1',
-      [TRAINEE_EMAIL],
-    );
+    const existingTrainee = await tx.user.findUnique({
+      where: { email: TRAINEE_EMAIL },
+      select: { id: true, role: true, isDeleted: true },
+    });
 
-    if (existingTrainee.rows[0]) {
-      const trainee = existingTrainee.rows[0];
+    if (existingTrainee) {
+      const trainee = existingTrainee;
       if (trainee.role !== 'trainee' || trainee.isDeleted) {
         throw new Error(
           `${TRAINEE_EMAIL} exists but is not an active trainee account.`,
@@ -146,79 +144,82 @@ async function main() {
         );
       }
 
-      const result = await client.query(
-        `INSERT INTO "User"
-          ("name", "email", "passwordHash", "passwordChangeRequired", "role", "createdAt", "updatedAt")
-         VALUES ($1, $2, $3, true, 'trainee', NOW(), NOW())
-         RETURNING "id"`,
-        ['Sample Trainee', TRAINEE_EMAIL, await hashPassword(initialPassword)],
-      );
-      traineeId = result.rows[0].id;
+      const trainee = await tx.user.create({
+        data: {
+          name: 'Sample Trainee',
+          email: TRAINEE_EMAIL,
+          passwordHash: await hashPassword(initialPassword),
+          passwordChangeRequired: true,
+          role: 'trainee',
+        },
+        select: { id: true },
+      });
+      traineeId = trainee.id;
     }
 
-    const existingCourse = await client.query(
-      `SELECT "id" FROM "Course"
-       WHERE "name" = $1 AND "trainer" = $2 AND "category" = $3 AND "isDeleted" = false
-       ORDER BY "id" ASC
-       LIMIT 1`,
-      [COURSE_NAME, 'Seed Trainer', 'General'],
-    );
-    const courseId: number = existingCourse.rows[0]
-      ? existingCourse.rows[0].id
-      : (
-          await client.query(
-            `INSERT INTO "Course"
-              ("name", "trainer", "category", "hours", "startDate", "createdAt", "updatedAt")
-             VALUES ($1, $2, $3, 8, DATE '2030-01-01', NOW(), NOW())
-             RETURNING "id"`,
-            [COURSE_NAME, 'Seed Trainer', 'General'],
-          )
-        ).rows[0].id;
+    const existingCourse = await tx.course.findFirst({
+      where: {
+        name: COURSE_NAME,
+        trainer: 'Seed Trainer',
+        category: 'General',
+        isDeleted: false,
+      },
+      orderBy: { id: 'asc' },
+      select: { id: true },
+    });
+    const course = existingCourse
+      ? existingCourse
+      : await tx.course.create({
+          data: {
+            name: COURSE_NAME,
+            trainer: 'Seed Trainer',
+            category: 'General',
+            hours: 8,
+            startDate: new Date('2030-01-01T00:00:00.000Z'),
+          },
+          select: { id: true },
+        });
+    const courseId = course.id;
 
-    await client.query(
-      `INSERT INTO "CourseEnrollment" ("courseId", "userId")
-       VALUES ($1, $2)
-       ON CONFLICT ("courseId", "userId") DO NOTHING`,
-      [courseId, traineeId],
-    );
-    await client.query(
-      `INSERT INTO "CourseAttendance" ("courseId", "userId")
-       VALUES ($1, $2)
-       ON CONFLICT ("courseId", "userId") DO NOTHING`,
-      [courseId, traineeId],
-    );
-    await client.query(
-      `INSERT INTO "CourseRating" ("courseId", "userId", "rating", "comment", "createdAt", "updatedAt")
-       VALUES ($1, $2, 5, 'Seeded sample rating', NOW(), NOW())
-       ON CONFLICT ("courseId", "userId") DO NOTHING`,
-      [courseId, traineeId],
-    );
-
-    const ratingSummary = await client.query(
-      `SELECT AVG("rating")::float8 AS "averageRating", COUNT(*)::int AS "ratingsCount"
-       FROM "CourseRating"
-       WHERE "courseId" = $1`,
-      [courseId],
-    );
-    await client.query(
-      `UPDATE "Course"
-       SET "averageRating" = $2, "ratingsCount" = $3, "updatedAt" = NOW()
-       WHERE "id" = $1`,
-      [
-        courseId,
-        Number((ratingSummary.rows[0].averageRating ?? 0).toFixed(2)),
-        ratingSummary.rows[0].ratingsCount,
+    await tx.courseEnrollment.createMany({
+      data: [{ courseId, userId: traineeId }],
+      skipDuplicates: true,
+    });
+    await tx.courseAttendance.createMany({
+      data: [{ courseId, userId: traineeId }],
+      skipDuplicates: true,
+    });
+    await tx.courseRating.createMany({
+      data: [
+        {
+          courseId,
+          userId: traineeId,
+          rating: 5,
+          comment: 'Seeded sample rating',
+        },
       ],
-    );
+      skipDuplicates: true,
+    });
 
-    const activeRefreshToken = await client.query(
-      `SELECT "id" FROM "RefreshToken"
-       WHERE "userId" = $1 AND "expiresAt" > NOW()
-       LIMIT 1`,
-      [traineeId],
-    );
+    const ratingSummary = await tx.courseRating.aggregate({
+      where: { courseId },
+      _avg: { rating: true },
+      _count: { _all: true },
+    });
+    await tx.course.update({
+      where: { id: courseId },
+      data: {
+        averageRating: Number((ratingSummary._avg.rating ?? 0).toFixed(2)),
+        ratingsCount: ratingSummary._count._all,
+      },
+    });
 
-    if (activeRefreshToken.rowCount === 0) {
+    const activeRefreshToken = await tx.refreshToken.findFirst({
+      where: { userId: traineeId, expiresAt: { gt: new Date() } },
+      select: { id: true },
+    });
+
+    if (!activeRefreshToken) {
       const refreshSecret = process.env.JWT_REFRESH_SECRET;
       if (!refreshSecret || Buffer.byteLength(refreshSecret, 'utf8') < 32) {
         throw new Error(
@@ -227,30 +228,17 @@ async function main() {
       }
 
       const refreshToken = createRefreshToken(traineeId, refreshSecret);
-      await client.query(
-        `INSERT INTO "RefreshToken" ("tokenHash", "userId", "expiresAt")
-         VALUES ($1, $2, $3)`,
-        [refreshToken.tokenHash, traineeId, refreshToken.expiresAt],
-      );
+      await tx.refreshToken.create({
+        data: { ...refreshToken, userId: traineeId },
+      });
     }
 
-    await client.query('COMMIT');
-    console.log(
-      `Seed data ensured (admin id: ${adminId}, trainee id: ${traineeId}, course id: ${courseId}).`,
-    );
-  } catch (error) {
-    try {
-      await client.query('ROLLBACK');
-    } catch (rollbackError) {
-      throw new AggregateError(
-        [error, rollbackError],
-        'Seed failed and its transaction could not be rolled back.',
-      );
-    }
-    throw error;
-  } finally {
-    client.release();
-  }
+    return { adminId, traineeId, courseId };
+  });
+
+  console.log(
+    `Seed data ensured (admin id: ${seededIds.adminId}, trainee id: ${seededIds.traineeId}, course id: ${seededIds.courseId}).`,
+  );
 }
 
 main()
@@ -259,5 +247,9 @@ main()
     process.exitCode = 1;
   })
   .finally(async () => {
-    await pool.end();
+    try {
+      await prisma.$disconnect();
+    } finally {
+      await pool.end();
+    }
   });

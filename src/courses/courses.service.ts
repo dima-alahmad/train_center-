@@ -85,9 +85,8 @@ function buildWhereClause(query: CourseListQueryDto): Prisma.Sql {
   if (query.category) {
     conditions.push(
       Prisma.sql`LOWER(c."category") = LOWER(${query.category})`,
-    );
-  }
-
+    );}
+   
   return Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
 }
 
